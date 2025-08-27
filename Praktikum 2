@@ -1,0 +1,12 @@
+library(spatstat.data)
+library(spatstat.geom)
+library(spatstat)
+data(package = "spatstat.data")
+
+head(japanesepines)
+class(japanesepines)
+
+Plot(japanesepines)
+axis(1)
+axis(2)
+
