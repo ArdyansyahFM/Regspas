@@ -1,1 +1,273 @@
-R
+# Library yang diperlukan
+```{r}
+library(sf)
+library(spdep)
+library(ggplot2)
+library(dplyr)
+library(tmap)
+library(spatstat.geom)
+```
+
+# Baca data
+```{r}
+data_df <- 
+print(head(data_df))
+#konversi ke objek spasial
+data_sf <- st_as_sf(
+  data_df,
+  coords = c("long", "lat"),
+  crs = 4326
+)
+print(data_sf)
+# Ekstrak koordinat dalam format matriks untuk spdep
+coords <- st_coordinates(data_sf)
+
+```
+# Eksplorasi Data Spasial
+## Peta titik dan heatmap
+```{r}
+# Peta Titik (Point Map)
+tmap_mode("plot") # Gunakan mode statis
+map_points <- tm_shape(data_sf) +
+  tm_dots(
+    col = "PROPINSI",
+    size = 0.5,
+    palette = "Set1",
+    legend.show = TRUE
+  ) +
+  tm_layout(
+    title = "Peta Sebaran Lokasi Kabupaten",
+    title.position = c("center", "top")
+  )
+print(map_points)
+tmap_save(map_points, "map_sebaran_kabupaten.png")
+
+# Heatmap/Peta Tematik untuk Variabel y
+map_heatmap_y <- tm_shape(data_sf) +
+  tm_bubbles(
+    col = "y",
+    size = "y",
+    palette = "Reds",
+    style = "quantile",
+    title.col = "Nilai Variabel Y",
+    title.size = "Nilai Variabel Y"
+  ) +
+  tm_layout(
+    title = "Peta Tematik Variabel Y",
+    legend.outside = TRUE
+  )
+print(map_heatmap_y)
+tmap_save(map_heatmap_y, "map_heatmap_y.png")
+```
+
+## K-Empiris
+```{r}
+window_bbox <- st_bbox(data_sf)
+study_window <- owin(
+  xrange = c(window_bbox["xmin"], window_bbox["xmax"]),
+  yrange = c(window_bbox["ymin"], window_bbox["ymax"])
+)
+
+data_ppp <- as.ppp(coords, W = study_window)
+
+# Hitung Fungsi K Empiris
+K_est <- Kest(data_ppp)
+
+# Plot Fungsi K
+plot(
+  K_est,
+  main = "Fungsi K Empiris (Kest)",
+  xlab = "Jarak (r)",
+  ylab = "K(r)"
+)
+```
+
+# Matriks Pembobot Spasial Berdasarkan Jarak
+## Radial Distance Weight
+```{r}
+# Tentukan jarak ambang (dmax)
+dists_knn <- knearneigh(data_sf, k = 1)
+max_dist <- max(unlist(nbdists(dists_knn, data_sf)))
+# Atau menggunakan rata-rata jarak ke tetangga ke-1
+dmax <- mean(unlist(nbdists(dists_knn, data_sf))) * 1.5
+print(paste("Jarak Ambang (dmax) yang digunakan:", round(dmax, 4)))
+
+# Hitung tetangga dengan jarak band
+nb_radial <- dnearneigh(data_sf, d1 = 0, d2 = dmax)
+
+# Ubah ke listw (row-standardized)
+lw_radial <- nb2listw(nb_radial, style = "W", zero.policy = TRUE)
+print(summary(lw_radial)) 
+```
+
+## Inverse Distance Weight
+```{r}
+# Hitung matriks jarak (dalam meter atau unit CRS)
+dists_all <- as.matrix(dist(coords))
+
+# Hitung invers jarak (1/d, 1/d^2, dll.). Kita gunakan 1/d.
+# Perhatian: Jarak 0 (titik ke dirinya sendiri) akan diubah menjadi 0.
+inv_dist_matrix <- 1 / dists_all
+diag(inv_dist_matrix) <- 0
+
+# Ubah ke listw (row-standardized)
+# Menggunakan mat2listw
+lw_inv_dist <- mat2listw(inv_dist_matrix, style = "W")
+print(summary(lw_inv_dist))
+```
+
+## Exponential Distance Weight
+```{r}
+# Hitung pembobot eksponensial (contoh: exp(-1 * d))
+exp_dist_matrix <- exp(-1 * dists_all)
+diag(exp_dist_matrix) <- 0
+
+# Ubah ke listw (row-standardized)
+lw_exp_dist <- mat2listw(exp_dist_matrix, style = "W")
+print(summary(lw_exp_dist))
+```
+
+## K-Nearest Neighbor
+```{r}
+# Hitung 4 tetangga terdekat
+nb_knn <- knearneigh(data_sf, k = 4)
+nb_knn_list <- knn2nb(nb_knn)
+
+# Ubah ke listw (row-standardized)
+lw_knn <- nb2listw(nb_knn_list, style = "W")
+print(summary(lw_knn))
+```
+
+# Hitung nilai Morans'I
+```{r}
+# Definisikan variabel respon
+var_y <- data_sf$y
+
+# DAFTAR LISTW HANYA BERISI METODE BERBASIS JARAK
+listw_methods <- list(
+  Radial_Distance = lw_radial,
+  Inverse_Distance = lw_inv_dist,
+  Exponential_Distance = lw_exp_dist,
+  KNN_4 = lw_knn
+)
+
+# Inisialisasi data frame untuk hasil
+moran_results <- data.frame(
+  Metode_W = character(),
+  Moran_I = numeric(),
+  P_Value = numeric(),
+  stringsAsFactors = FALSE
+)
+
+# Loop untuk menghitung Moran's I
+for (name in names(listw_methods)) {
+  res_moran <- moran.test(
+    var_y,
+    listw_methods[[name]],
+    alternative = "two.sided",
+    zero.policy = TRUE
+  )
+  moran_results <- moran_results %>%
+    add_row(
+      Metode_W = name,
+      Moran_I = res_moran$estimate[1],
+      P_Value = res_moran$p.value
+    )
+}
+
+# Tampilkan hasil
+print("Hasil Uji Moran's I (Hanya Metode Jarak):")
+print(moran_results)
+```
+
+# Membandingkan Nilai Moran's I antarmetode
+```{r}
+# Menambahkan kolom Signifikansi
+moran_results_sorted <- moran_results %>%
+  mutate(
+    Signifikansi = ifelse(P_Value < 0.05, "Signifikan", "Tidak Signifikan")
+  ) %>%
+  arrange(desc(Moran_I))
+
+print("Perbandingan Hasil Moran's I (Hanya Metode Jarak):")
+print(moran_results_sorted)
+```
+
+# Analisis LISA
+## Hitung Lisa
+```{r}
+# Hitung LISA (Local Moran's I)
+lisa_res <- localmoran(var_y, lw_inv_dist, zero.policy = TRUE)
+
+# Tambahkan hasil LISA ke data spasial
+data_sf <- data_sf %>%
+  mutate(
+    LISA_I = lisa_res[, "Ii"],
+    LISA_P = lisa_res[, "Pr(z != E(Ii))"],
+    LISA_Z = lisa_res[, "Z.Ii"]
+  )
+
+# Buat Klasifikasi LISA (untuk Peta Klaster)
+# Menggunakan fungsi quadfit dari spdep
+quads <- attr(lisa_res, "quadrature")
+
+# Klasifikasi Klaster (HL=High-High, LL=Low-Low, dll.)
+cluster_labels <- c("HH", "LH", "LL", "HL", "Non-Signifikan")
+# Ambil nilai y yang sudah distandarisasi
+y_std <- scale(var_y)
+# Tentukan kuadran berdasarkan nilai y_std dan LISA_I
+lisa_cluster <- ifelse(
+    data_sf$LISA_P <= 0.05,
+    case_when(
+        y_std > 0 & data_sf$LISA_I > 0 ~ cluster_labels[1], # HH
+        y_std < 0 & data_sf$LISA_I > 0 ~ cluster_labels[3], # LL
+        y_std < 0 & data_sf$LISA_I < 0 ~ cluster_labels[2], # LH
+        y_std > 0 & data_sf$LISA_I < 0 ~ cluster_labels[4], # HL
+        TRUE ~ cluster_labels[5]
+    ),
+    cluster_labels[5]
+)
+
+data_sf$LISA_Cluster <- factor(lisa_cluster, levels = cluster_labels)
+```
+
+## Peta Klaster LISA
+```{r}
+# Peta Klaster LISA
+map_lisa_cluster <- tm_shape(data_sf) +
+  tm_bubbles(
+    col = "LISA_Cluster",
+    size = 0.5,
+    palette = c("red", "lightblue", "blue", "pink", "grey"), # HH, LH, LL, HL, Non-Signifikan
+    title.col = "Klaster LISA (Alpha=0.05)",
+    legend.show = TRUE
+  ) +
+  tm_layout(
+    title = "Peta Klaster LISA (W: Inverse Distance)",
+    legend.outside = TRUE
+  )
+print(map_lisa_cluster)
+tmap_save(map_lisa_cluster, "map_lisa_cluster.png")
+```
+
+## Moran Scatter Plot
+```{r}
+# Hitung lag spasial (W * y)
+y_lag <- lag.listw(lw_inv_dist, var_y)
+
+# Moran Scatter Plot
+moran_scatter_plot <- ggplot(data.frame(y = var_y, y_lag = y_lag), aes(x = y, y = y_lag)) +
+  geom_point() +
+  geom_smooth(method = "lm", se = FALSE, color = "red") +
+  geom_hline(yintercept = mean(y_lag), linetype = "dashed", color = "grey") +
+  geom_vline(xintercept = mean(var_y), linetype = "dashed", color = "grey") +
+  labs(
+    title = "Moran Scatter Plot (W: Inverse Distance)",
+    x = "Variabel Y (Nilai Z)",
+    y = "Spasial Lag dari Y (W*Y)"
+  ) +
+  theme_minimal()
+
+print(moran_scatter_plot)
+ggsave("moran_scatter_plot.png", moran_scatter_plot)
+```
